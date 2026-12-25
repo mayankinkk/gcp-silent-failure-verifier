@@ -183,4 +183,4 @@ tests/fixtures/                defective.sql, defective.py
 
 ## License
 
-Apache-2.0
+MIT

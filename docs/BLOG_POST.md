@@ -1,6 +1,6 @@
 # The Green Checks That Were Lying: Seven Silent Failures in a GCP Agentic Data Stack
 
-> **Repo:** `https://github.com/<you>/gcp-silent-failure-verifier`
+> **Repo:** `https://github.com/mayankinkk/gcp-silent-failure-verifier`
 > **Skill:** `skills/gcp-silent-failure-verifier/SKILL.md`
 
 I spent a week building a five-project Google Cloud agentic data science series:

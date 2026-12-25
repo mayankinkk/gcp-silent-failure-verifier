@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Audit a live GCP agentic data stack for silent failures: empty-but-successful results, false-positive cache status, permanently-false assertions, and misattributed latency."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 keywords = ["gcp", "bigquery", "alloydb", "dataplex", "iceberg", "observability", "verification"]
 dependencies = [
     "psycopg[binary]>=3.1",
