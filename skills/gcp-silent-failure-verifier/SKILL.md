@@ -35,8 +35,10 @@ execution time. Your job is to find those before the user acts on them.
    with zero `changeRequests` is a failure, not progress.
 5. **Never commit or print secrets.** Pass credentials via environment variables
    (`SFV_PG_PASSWORD`, `ALLOYDB_PASSWORD`); never hard-code them or echo them.
-6. **Exit code is the contract:** `0` clean, `1` FAIL present, `2` usage error or
-   `--strict` with WARN. Do not declare success on a non-zero exit.
+6. **Exit code is the contract:** `0` clean (and at least one check verified
+   something), `1` FAIL present, `2` usage error, `--strict` with WARN, **or
+   nothing verified (every finding is SKIP)**. Do not declare success on a
+   non-zero exit — and never call an all-SKIP run a pass.
 
 ## How to Run
 
@@ -58,8 +60,9 @@ sfv \
 
 `--json` is required when you need to consume results programmatically.
 `--list-checks` prints the catalogue. `--check ID` narrows to one check.
-`--no-database` skips every live probe (the tool then only reports SKIP for
-database checks — that is not a pass).
+`--no-database` skips every live probe. If every check ends up SKIP (e.g.
+`--no-database` with no `--scan`), the run exits `2` with `"passed": false` —
+that is not a pass.
 
 ## The Checks
 
@@ -70,7 +73,7 @@ database checks — that is not a pass).
 | `plan_match_case` | assertion permanently false | `position('ColumnarScan' IN plan)` vs plan text `columnar scan` |
 | `iceberg_snapshot_label` | "latest" snapshot actually stale | `snapshots()[0]`, `v{i+1}`, `snapshot_id == 1` |
 | `latency_rtt_misdiagnosis` | RTT reported as query cost | `client_median` ≫ `server_execution`, ratio in the thousands |
-| `enrichment_empty` | enrichment never staged work | context set exists, all change-request endpoints 404 or empty |
+| `enrichment_empty` | enrichment never staged work | 200 from documented `changeRequests` with 0 items **and** an `agentTasks` entry for the context set; 403/404 are WARNs, never FAILs |
 | `bq_timetravel` | statement rejected or snapshot shifted | mixed `FOR SYSTEM_TIME`, `FOR SYSTEM_VERSION`, bare timestamps |
 
 ## Decision Flow

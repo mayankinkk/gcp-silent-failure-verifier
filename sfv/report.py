@@ -63,6 +63,11 @@ def render_text(report: Report, project_id: str, stream=None) -> str:
         f"  FAIL {counts['FAIL']}   WARN {counts['WARN']}   "
         f"PASS {counts['PASS']}   SKIP {counts['SKIP']}"
     )
+    if not report.has_verified:
+        append(_color(
+            "  NOTHING VERIFIED: every check was skipped - this run is not a pass.",
+            "31;1", enabled,
+        ))
     if report.skipped_checks:
         append(f"  unknown check ids: {', '.join(report.skipped_checks)}")
 
@@ -77,7 +82,8 @@ def render_json(report: Report, project_id: str) -> str:
         "counts": report.counts(),
         "executed": report.executed,
         "unknown_checks": report.skipped_checks,
-        "passed": not report.has_fail,
+        "passed": not report.has_fail and report.has_verified,
+        "verified": report.has_verified,
         "findings": [f.to_dict() for f in report.findings],
     }
     return json.dumps(payload, indent=2) + "\n"

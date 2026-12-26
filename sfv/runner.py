@@ -26,6 +26,14 @@ class Report:
     def has_warn(self) -> bool:
         return any(f.status is Status.WARN for f in self.findings)
 
+    @property
+    def has_verified(self) -> bool:
+        """True only if at least one finding actually verified something.
+
+        SKIP means *not checked*; a report of nothing but SKIPs is not a pass.
+        """
+        return any(f.status is not Status.SKIP for f in self.findings)
+
 
 def select(check_ids: list[str] | None) -> tuple[list[Check], list[str]]:
     if not check_ids:

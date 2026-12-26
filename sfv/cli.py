@@ -118,4 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if report.has_warn and args.strict:
         return 2
+    if not report.has_verified:
+        # Every finding is SKIP: nothing was checked, so nothing passed.
+        return 2
     return 0

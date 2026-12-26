@@ -27,7 +27,7 @@ sfv --project my-project --no-database --scan ./sql --scan ./scripts
 | `plan_match_case` | Verification assertions that are **permanently false** | Scans `.sql` / `.py` for `position('ColumnarScan' IN …)`, `'ColumnarScan' in plan`, `LIKE '%…%'` where the literal differs from the planner's spelling only by case or spacing |
 | `iceberg_snapshot_label` | "Latest" snapshot that is actually stale | Flags `snapshots()[0]`, `v{i+1}` labels, `snapshot_id == 1`, and `len(snapshots()) == 1` assumptions |
 | `latency_rtt_misdiagnosis` | **Round trip reported as query execution time** | Measures client median (`SELECT 1`) against server `EXPLAIN ANALYZE` execution time; also flags `time.time()` / `perf_counter()` wrapped around `.execute()` |
-| `enrichment_empty` | Enrichment reported running while **`changeRequests` is empty** | Probes the Dataplex context set *and* five candidate change-request endpoints, distinguishing "does not exist" from "exists but staged nothing" |
+| `enrichment_empty` | Enrichment reported running while **`changeRequests` is empty** | Probes the **documented** location-scoped `changeRequests` + `agentTasks` REST collections; **FAIL only when a task for the context set exists and staged nothing** — 403 is an IAM WARN, 404 is an unverifiable WARN, never a FAIL |
 | `bq_timetravel` | Statement rejected, or snapshot silently shifted by the UTC offset | Finds the same table used **with and without** `FOR SYSTEM_TIME AS OF` in one statement, `FOR SYSTEM_VERSION` (PostgreSQL syntax), and bare timestamps |
 
 Static checks (3, 4, 7 and the source half of 5) run with **no cloud or database
@@ -83,11 +83,13 @@ Environment equivalents: `PROJECT_ID`, `REGION`, `ALLOYDB_CLUSTER_ID`,
 
 | Code | Meaning |
 |---|---|
-| `0` | No `FAIL` findings (a `WARN` still requires `--strict` to fail) |
+| `0` | No `FAIL` findings **and at least one check actually verified something** (a `WARN` still requires `--strict` to fail) |
 | `1` | At least one `FAIL` |
-| `2` | Usage error, unknown check id, or `--strict` with `WARN` |
+| `2` | Usage error, unknown check id, `--strict` with `WARN`, **or nothing verified (every finding is `SKIP`) |
 
-**`SKIP` is never a pass.** It means *not checked*. The report always says which
+**`SKIP` is never a pass.** It means *not checked*. A run where every check was
+skipped exits `2`, reports `"passed": false` / `"verified": false` in JSON, and
+prints `NOTHING VERIFIED` in the text summary. The report always says which
 checks were skipped and why.
 
 ---
@@ -110,16 +112,28 @@ A real audit against a live project:
                   ratio=3664x, network_floor=307.7ms
 
 [FAIL] Semantic enrichment staged zero change requests
-  [FAIL] Enrichment progress is unverifiable (0 change-request endpoints)
-        evidence: .../changeRequests -> 404
-                  .../enrichmentJobs   -> 404
-                  .../enrichments      -> 404
-        fix: Open Knowledge Studio and read the enrichment job status directly;
-             do not treat 'job created' as 'entries enriched'.
+  [FAIL] Enrichment task exists but staged ZERO change requests
+        evidence: GET .../v1/projects/P/locations/us/changeRequests -> 200
+                  GET .../v1/projects/P/locations/us/agentTasks -> 200
+        fix: Do not report the enrichment as complete. Re-run the task from
+             Knowledge Studio and confirm changeRequests > 0 (or job output)
+             before scoring.
 
 summary
   FAIL 1   WARN 3   PASS 8   SKIP 0
 ```
+
+Classification rules for `enrichment_empty` (the endpoints are the
+**documented** location-scoped collections, not guesses):
+
+| Probe result | Verdict |
+|---|---|
+| HTTP 401/403 | `WARN` — IAM blocked the probe; says nothing about enrichment |
+| HTTP 404/405/400 on `changeRequests` | `WARN` — endpoint absent on this API build; cannot verify |
+| 200 with items | `PASS` |
+| 200 with 0 items **and** an `agentTasks` entry references the context set | `FAIL` — task exists, staged nothing |
+| 200 with 0 items, no matching task | `SKIP` — nothing was supposed to stage work |
+| transport error / unparseable body | `SKIP` |
 
 That `3664x` ratio is the whole point of the latency check: the database
 executes `SELECT 1` in **0.084 ms** while the client observes **307.7 ms**. Any
@@ -132,7 +146,7 @@ the original lab.
 ## Evidence it works
 
 ```bash
-.venv/bin/python -m pytest -q      # 19 passed
+.venv/bin/python -m pytest -q      # 31 passed
 ```
 
 The test suite contains two fixtures that encode the defects as they originally
@@ -143,10 +157,12 @@ existed:
 - `tests/fixtures/defective.py` — `"ColumnarScan" in plan_text`,
   `snapshots()[0]`, `v{i+1}`, `time.time()` around `.execute()`
 
-Against those fixtures the verifier reports **9 FAIL / 3 WARN**. Against the
-patched, real project sources it reports **0 FAIL**. That pair of results is the
-regression guarantee: the checks fire on the broken input and stay quiet on the
-fixed one.
+Against those fixtures the verifier reports **9 FAIL / 3 WARN** (the live checks
+report `SKIP`, never a fake pass). Against the patched, real project sources it
+reports **0 FAIL**. That pair of results is the regression guarantee: the checks
+fire on the broken input and stay quiet on the fixed one. A run with **no**
+verification input (`--no-database` and no `--scan`) reports 7 `SKIP`, exits
+**2**, and sets `"passed": false`.
 
 ---
 

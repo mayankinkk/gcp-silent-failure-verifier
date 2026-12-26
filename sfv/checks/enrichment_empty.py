@@ -2,26 +2,22 @@ from __future__ import annotations
 
 import json
 import urllib.error
-import urllib.parse
 import urllib.request
 
 from ..base import Check, Context, Finding, Severity, Status
 
-CHANGE_REQUEST_PATHS = (
-    "/v1/{parent}/changeRequests",
-    "/v1/{parent}:listChangeRequests",
-    "/v1/{parent}/enrichmentJobs",
-    "/v1/{parent}/enrichments",
-    "/v1/{parent}:listEnrichmentJobs",
-)
-
-ROOT_PATHS = (
-    "/v1/{root}/contextSets/{cs}",
-    "/v1/{root}/contextSets/{cs}/enrichment",
-    "/v1/{root}/contextSets/{cs}:get",
-)
+# Documented Dataplex/Knowledge Catalog REST resources (v1):
+#   GET https://dataplex.googleapis.com/v1/{parent=projects/*/locations/*}/changeRequests
+#   GET https://dataplex.googleapis.com/v1/{parent=projects/*/locations/*}/agentTasks
+# Both are LOCATION-scoped, not context-set-scoped. The context set is matched
+# client-side against the agent task payloads.
+CHANGE_REQUEST_PATH = "/v1/projects/{project}/locations/{location}/changeRequests"
+AGENT_TASKS_PATH = "/v1/projects/{project}/locations/{location}/agentTasks"
 
 API = "https://dataplex.googleapis.com"
+
+AUTH_STATUSES = (401, 403)
+MISSING_STATUSES = (404, 405, 400)
 
 
 def _token() -> str:
@@ -60,8 +56,13 @@ def _count(payload: str) -> tuple[int | None, list[str]]:
         return None, []
     if not isinstance(data, dict):
         return None, []
-    items = data.get("changeRequests") or data.get("enrichmentJobs") or data.get("enrichments") or data.get("items")
-    if isinstance(items, list):
+    items: list | None = None
+    for key in ("changeRequests", "agentTasks", "enrichmentJobs", "enrichments", "items"):
+        value = data.get(key)
+        if isinstance(value, list):
+            items = value
+            break
+    if items is not None:
         names = []
         for it in items:
             if isinstance(it, dict):
@@ -72,136 +73,167 @@ def _count(payload: str) -> tuple[int | None, list[str]]:
     return None, list(data.keys())
 
 
+def _finding(status: Status, title: str, detail: str, evidence: str = "",
+             remediation: str = "", severity: Severity = Severity.MEDIUM) -> Finding:
+    return Finding(
+        check_id="enrichment_empty",
+        status=status,
+        title=title,
+        detail=detail,
+        evidence=evidence,
+        remediation=remediation,
+        severity=severity,
+    )
+
+
 def run(ctx: Context) -> list[Finding]:
     if not ctx.context_set:
-        return [Finding(
-            check_id="enrichment_empty",
-            status=Status.SKIP,
-            title="No context set configured",
-            detail="Pass --context-set NAME to enable the enrichment probe.",
+        return [_finding(
+            Status.SKIP,
+            "No context set configured",
+            "Pass --context-set NAME to enable the enrichment probe.",
             severity=Severity.LOW,
         )]
 
     try:
         token = _token()
     except Exception as exc:
-        return [Finding(
-            check_id="enrichment_empty",
-            status=Status.SKIP,
-            title="Could not mint Dataplex access token",
-            detail=f"{type(exc).__name__}: {exc}",
+        return [_finding(
+            Status.SKIP,
+            "Could not mint Dataplex access token",
+            f"{type(exc).__name__}: {exc}",
             severity=Severity.LOW,
         )]
 
-    root = f"projects/{ctx.project_id}/locations/{ctx.context_set_location}"
-    parent = f"{root}/contextSets/{ctx.context_set}"
-    quoted_parent = urllib.parse.quote(parent, safe="/")
+    location = ctx.context_set_location
+    cr_path = CHANGE_REQUEST_PATH.format(project=ctx.project_id, location=location)
+    at_path = AGENT_TASKS_PATH.format(project=ctx.project_id, location=location)
 
-    root_status, root_body = 0, ""
-    for tpl in ROOT_PATHS:
-        status, body = _get(tpl.format(root=root, cs=ctx.context_set), token)
-        if status == 200:
-            root_status, root_body = status, body
-            break
-        if status not in (404, 400):
-            root_status, root_body = status, body
+    cr_status, cr_body = _get(cr_path, token)
+    at_status, at_body = _get(at_path, token)
+    evidence = f"GET {cr_path} -> {cr_status}\nGET {at_path} -> {at_status}"
 
-    if root_status == 404:
-        return [Finding(
-            check_id="enrichment_empty",
-            status=Status.SKIP,
-            title=f"Context set {ctx.context_set} not found",
-            detail=f"Dataplex returned 404 for {parent}.",
-            severity=Severity.MEDIUM,
-        )]
-
-    probed: list[str] = []
-    successes: list[tuple[str, int, list[str]]] = []
-    not_found: list[str] = []
-    other_errors: list[str] = []
-
-    for tpl in CHANGE_REQUEST_PATHS:
-        path = tpl.format(parent=quoted_parent)
-        status, body = _get(path, token)
-        probed.append(f"{path} -> {status}")
-        if status == 200:
-            count, names = _count(body)
-            successes.append((path, count if count is not None else -1, names))
-        elif status in (404, 405, 400):
-            not_found.append(f"{path} -> {status}")
-        else:
-            other_errors.append(f"{path} -> {status} {body[:160]}")
-
-    evidence = "\n".join(probed)
-
-    if not successes:
-        detail = (
-            "No enrichment/change-request endpoint responded. Dataplex exposes the context "
-            "set but not the enrichment job surface on this path, so a task that appears "
-            "'running' in the console cannot be verified programmatically."
-        )
-        findings = [Finding(
-            check_id="enrichment_empty",
-            status=Status.FAIL,
-            title="Enrichment progress is unverifiable (0 change-request endpoints)",
-            detail=detail,
+    # Auth errors are an IAM problem, never evidence about enrichment progress.
+    if cr_status in AUTH_STATUSES or at_status in AUTH_STATUSES:
+        blocked = [p for p, s in ((cr_path, cr_status), (at_path, at_status))
+                   if s in AUTH_STATUSES]
+        return [_finding(
+            Status.WARN,
+            "Enrichment probe blocked by IAM (HTTP 403/401)",
+            (
+                "The Dataplex API refused the probe with an authorization error. "
+                "This says NOTHING about whether enrichment staged change requests; "
+                "it means the verifier cannot read the surface at all."
+            ),
             evidence=evidence,
             remediation=(
-                "Open Knowledge Studio and read the enrichment job status directly; "
-                "do not treat 'job created' as 'entries enriched'. Re-run this check "
-                "if a change-request endpoint becomes available."
+                "Grant the caller roles/dataplex.contentUser (plus "
+                "roles/dataplex.catalogViewer on the project) and confirm "
+                "`gcloud auth print-access-token` uses the right account. "
+                f"Blocked: {', '.join(blocked)}"
             ),
-            severity=Severity.HIGH,
-        )]
-        if root_status == 200:
-            findings.append(Finding(
-                check_id="enrichment_empty",
-                status=Status.PASS,
-                title="Context set itself is reachable",
-                detail=f"GET {parent} -> 200. The object exists; only the enrichment surface is missing.",
-                evidence=(root_body or "")[:240],
-                severity=Severity.LOW,
-            ))
-        return findings
-
-    findings = []
-    for path, count, names in successes:
-        if count == 0:
-            findings.append(Finding(
-                check_id="enrichment_empty",
-                status=Status.FAIL,
-                title="Enrichment endpoint returned ZERO change requests",
-                detail=(
-                    "The context set exists and the enrichment surface answers, but the "
-                    "change-request collection is empty. The enrichment task never staged "
-                    "any work - semantic entries were never written."
-                ),
-                evidence=f"{path} -> 200 with 0 items",
-                remediation=(
-                    "Do not report Path A as complete. Re-run the enrichment from Knowledge "
-                    "Studio and confirm changeRequests > 0 before scoring."
-                ),
-                severity=Severity.HIGH,
-            ))
-        else:
-            findings.append(Finding(
-                check_id="enrichment_empty",
-                status=Status.PASS,
-                title=f"Enrichment staged {count} change request(s)",
-                detail=", ".join(n for n in names if n)[:240] or "collection non-empty",
-                evidence=path,
-                severity=Severity.LOW,
-            ))
-    if other_errors:
-        findings.append(Finding(
-            check_id="enrichment_empty",
-            status=Status.WARN,
-            title="Some enrichment endpoints errored",
-            detail="; ".join(other_errors)[:400],
-            evidence=evidence,
             severity=Severity.MEDIUM,
-        ))
-    return findings
+        )]
+
+    # Documented endpoints missing on this API build: cannot verify, never FAIL.
+    if cr_status in MISSING_STATUSES:
+        return [_finding(
+            Status.WARN,
+            "Change-request endpoint not present in this API build",
+            (
+                f"GET {cr_path} returned {cr_status}. The documented "
+                "projects.locations.changeRequests collection is unavailable here, "
+                "so enrichment progress cannot be verified from the CLI. "
+                "This is NOT evidence that enrichment failed."
+            ),
+            evidence=evidence,
+            remediation=(
+                "Check the Dataplex REST reference for your API version, or read "
+                "the enrichment job status directly in Knowledge Studio."
+            ),
+            severity=Severity.MEDIUM,
+        )]
+
+    if cr_status != 200:
+        return [_finding(
+            Status.SKIP,
+            "Change-request probe failed",
+            f"GET {cr_path} returned {cr_status or 'a transport error'}: "
+            f"{cr_body[:200]}",
+            evidence=evidence,
+            severity=Severity.LOW,
+        )]
+
+    count, names = _count(cr_body)
+    if count is None:
+        return [_finding(
+            Status.SKIP,
+            "Change-request response unparseable",
+            f"GET {cr_path} returned 200 but no list payload: {cr_body[:200]}",
+            evidence=evidence,
+            severity=Severity.LOW,
+        )]
+
+    if count > 0:
+        return [_finding(
+            Status.PASS,
+            f"Enrichment staged {count} change request(s)",
+            ", ".join(n for n in names if n)[:240] or "collection non-empty",
+            evidence=f"{cr_path} -> 200 with {count} item(s)",
+            severity=Severity.LOW,
+        )]
+
+    # count == 0: only a task staged for THIS context set turns that into a
+    # silent-failure FAIL; location-wide zeros alone are not evidence.
+    if at_status != 200:
+        return [_finding(
+            Status.WARN,
+            "Zero change requests, task status unreadable - NOT verified",
+            (
+                f"The change-request collection is empty, but the agentTasks probe "
+                f"returned {at_status or 'a transport error'}, so there is no "
+                "evidence an enrichment task for this context set should have "
+                "staged work. Not a pass and not a failure."
+            ),
+            evidence=evidence,
+            remediation="Fix agentTasks access (see IAM roles) and re-run.",
+            severity=Severity.MEDIUM,
+        )]
+
+    _, task_names = _count(at_body)
+    # Task payloads embed the context set reference; match on names or raw body.
+    mentions = any(ctx.context_set in n for n in task_names) or ctx.context_set in at_body
+    if not mentions:
+        return [_finding(
+            Status.SKIP,
+            f"No enrichment task found for context set {ctx.context_set}",
+            (
+                "agentTasks answered but no task references this context set, "
+                "so an empty change-request collection is expected (nothing "
+                "was supposed to stage work)."
+            ),
+            evidence=evidence,
+            severity=Severity.LOW,
+        )]
+
+    return [_finding(
+        Status.FAIL,
+        "Enrichment task exists but staged ZERO change requests",
+        (
+            f"An agent task references context set {ctx.context_set} while the "
+            "change-request collection is empty: the task reported progress but "
+            "never staged any metadata work. Caveat: tasks with auto-publish "
+            "write directly without change-request records - confirm the job "
+            "status in Knowledge Studio before scoring."
+        ),
+        evidence=evidence,
+        remediation=(
+            "Do not report the enrichment as complete. Re-run the task from "
+            "Knowledge Studio and confirm changeRequests > 0 (or job output) "
+            "before scoring."
+        ),
+        severity=Severity.HIGH,
+    )]
 
 
 CHECK = Check(

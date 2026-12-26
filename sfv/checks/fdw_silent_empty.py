@@ -25,18 +25,28 @@ def _flags(ctx: Context) -> dict[str, str]:
 def _cluster_sa(ctx: Context) -> str:
     if not ctx.alloydb_cluster:
         return ""
-    _, out = ctx.run_gcloud(
+    code, out = ctx.run_gcloud(
         "beta", "alloydb", "clusters", "describe", ctx.alloydb_cluster,
         "--region", ctx.region, "--format", "value(serviceAccountEmail)",
     )
+    if code != 0:
+        return ""
     return out.strip()
+
+
+def _principal(value: str) -> str:
+    """Canonical form of an IAM member or bare account: strip any 'prefix:'."""
+    value = value.strip().lower()
+    return value.split(":", 1)[1] if ":" in value else value
 
 
 def _has_role(ctx: Context, member: str, role: str) -> bool | None:
     if not member:
         return None
+    # gcloud projects get-iam-policy takes PROJECT_ID as a positional argument;
+    # --project alone is a usage error and this call would always fail.
     code, out = ctx.run_gcloud(
-        "projects", "get-iam-policy", "--format", "json",
+        "projects", "get-iam-policy", ctx.project_id, "--format", "json",
     )
     if code != 0:
         return None
@@ -44,8 +54,11 @@ def _has_role(ctx: Context, member: str, role: str) -> bool | None:
         policy = json.loads(out)
     except json.JSONDecodeError:
         return None
+    target = _principal(member)
     for binding in policy.get("bindings", []):
-        if binding.get("role") == role and member in (binding.get("members") or []):
+        if binding.get("role") != role:
+            continue
+        if any(_principal(m) == target for m in (binding.get("members") or [])):
             return True
     return False
 
@@ -166,6 +179,21 @@ def run(ctx: Context) -> list[Finding]:
             evidence=f"serviceAccount={sa}",
             severity=Severity.LOW,
         ))
+    else:
+        findings.append(Finding(
+            check_id="fdw_silent_empty",
+            status=Status.SKIP,
+            title="IAM policy unreadable - readSessionUser binding NOT verified",
+            detail=(
+                "gcloud projects get-iam-policy did not return a policy "
+                "(missing credentials, gcloud unavailable, or API error). "
+                "The roles/bigquery.readSessionUser binding is unverified; "
+                "do not read the silence as compliance."
+            ),
+            evidence=f"serviceAccount={sa or '(cluster SA not readable)'}",
+            remediation="Run `gcloud auth list` and re-run with credentials that can get the project IAM policy.",
+            severity=Severity.MEDIUM,
+        ))
 
     try:
         tables = _foreign_tables(ctx)
@@ -191,9 +219,19 @@ def run(ctx: Context) -> list[Finding]:
 
     for name, project, dataset, table in tables:
         if not (project and dataset and table):
+            findings.append(Finding(
+                check_id="fdw_silent_empty",
+                status=Status.WARN,
+                title=f"Foreign table {name} missing FDW options",
+                detail=(
+                    "project/dataset/table ftoptions are incomplete, so the BigQuery "
+                    "source cannot be compared. This table was NOT verified."
+                ),
+                evidence=f"project={project!r} dataset={dataset!r} table={table!r}",
+                remediation="Re-create the foreign table with complete OPTIONS (project, dataset, table).",
+                severity=Severity.MEDIUM,
+            ))
             continue
-        if dataset.startswith("auraretail") or "." in dataset:
-            pass
         try:
             with ctx.pg_connect() as conn, conn.cursor() as cur:
                 cur.execute(f'SELECT COUNT(*) FROM public."{name}"')
@@ -208,24 +246,19 @@ def run(ctx: Context) -> list[Finding]:
             ))
             continue
 
-        source_dataset = dataset.split(".")[-1] if "." in dataset else dataset
-        if "." in dataset:
-            findings.append(Finding(
-                check_id="fdw_silent_empty",
-                status=Status.PASS,
-                title=f"4-part Iceberg foreign table readable: {name}",
-                detail=f"Returned {fdw_rows} row(s) via dataset={dataset!r}.",
-                severity=Severity.LOW,
-            ))
-            continue
-
-        bq_rows = _bq_count(ctx, project, source_dataset, table)
+        # 3-part: `project.dataset.table`; 4-part BigLake/Iceberg:
+        # dataset is "catalog.namespace", so the ref becomes the documented
+        # P.C.N.T `project.catalog.namespace.table`. Same comparison either way.
+        bq_rows = _bq_count(ctx, project, dataset, table)
         if bq_rows is None:
             findings.append(Finding(
                 check_id="fdw_silent_empty",
                 status=Status.WARN,
                 title=f"Source count unavailable for {name}",
-                detail="BigQuery did not return a count; probe inconclusive.",
+                detail=(
+                    "BigQuery did not return a count (bad credentials, location "
+                    "mismatch, or permission); probe inconclusive - NOT verified."
+                ),
                 severity=Severity.MEDIUM,
             ))
             continue
@@ -239,7 +272,7 @@ def run(ctx: Context) -> list[Finding]:
                     "bigquery_fdw returned zero rows while the BigQuery source is non-empty. "
                     "No error is raised - callers see an empty result and proceed."
                 ),
-                evidence=f"fdw=0, bigquery={bq_rows}, source={project}.{source_dataset}.{table}",
+                evidence=f"fdw=0, bigquery={bq_rows}, source={project}.{dataset}.{table}",
                 remediation=(
                     "Verify roles/bigquery.readSessionUser on the cluster SA, "
                     "bigquery_fdw.enabled=on, and the user mapping on bigquery_server."
@@ -252,7 +285,7 @@ def run(ctx: Context) -> list[Finding]:
                 status=Status.PASS,
                 title=f"Live probe OK: {name}",
                 detail=f"Foreign table returned {fdw_rows} row(s); BigQuery source has {bq_rows}.",
-                evidence=f"source={project}.{source_dataset}.{table}",
+                evidence=f"source={project}.{dataset}.{table}",
                 severity=Severity.LOW,
             ))
     return findings
